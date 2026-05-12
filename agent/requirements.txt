@@ -1,0 +1,5 @@
+# Runtime deps for Cloud Run (GCP mode only).
+# Local dev uses the root requirements.txt instead.
+google-adk==1.31.0
+google-cloud-bigquery==3.41.0
+google-cloud-aiplatform==1.148.1
