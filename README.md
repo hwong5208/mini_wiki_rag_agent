@@ -92,8 +92,8 @@ mini_wiki_rag_agent/
 │   ├── __init__.py         ← exposes root_agent for ADK discovery
 │   └── agent.py            ← ADK root_agent with retrieve_passages tool
 ├── rag/
-│   ├── embedder.py         ← LocalEmbedder + VertexEmbedder
-│   ├── vector_store.py     ← ChromaStore + BigQueryStore
+│   ├── embedder.py         ← LocalEmbedder (MiniLM/CUDA) + VertexEmbedder (text-embedding-004)
+│   ├── vector_store.py     ← ChromaStore (cosine) + BigQueryStore (VECTOR_SEARCH)
 │   └── retriever.py        ← lazy-init retrieve_passages() ADK tool
 ├── data/
 │   ├── ingest.py           ← download dataset → embed → store
@@ -102,128 +102,236 @@ mini_wiki_rag_agent/
 │   ├── evaluate.py         ← Recall@k on QA pairs
 │   └── results.json        ← latest eval results
 ├── scripts/
-│   └── predeploy_check.py  ← pre-deploy QA checks (7 checks)
+│   └── predeploy_check.py  ← 7-point pre-deploy QA checks
+├── .env.example            ← all env vars documented
 ├── requirements.txt
-├── .env.example
 └── .gcloudignore
 ```
 
 ---
 
-## Quick Start — Local Dev
+## Step-by-Step: Local Dev
 
-### Prerequisites
-- Python 3.11+
-- CUDA GPU recommended (RTX 3080 used during dev)
-- [LM Studio](https://lmstudio.ai/) running with any GGUF model on `http://localhost:1234`
-
-### 1 · Install dependencies
+### Step 1 — Clone and create virtualenv
 
 ```bash
-python -m venv venv && venv/Scripts/activate   # Windows
-# source venv/bin/activate                      # Linux/Mac
+git clone https://github.com/<your-username>/mini_wiki_rag_agent.git
+cd mini_wiki_rag_agent
 
+python -m venv venv
+venv\Scripts\activate          # Windows
+# source venv/bin/activate     # Linux/Mac
+```
+
+### Step 2 — Install dependencies
+
+```bash
+# PyTorch with CUDA (for GPU embedding — skip --index-url for CPU-only)
 pip install torch --index-url https://download.pytorch.org/whl/cu121
+
+# All other deps
 pip install google-adk==1.31.0 litellm==1.83.7 sentence-transformers==3.4.1 \
     chromadb==1.5.9 datasets==3.6.0 huggingface-hub==0.30.2 rouge-score==0.1.2
 ```
 
-### 2 · Configure environment
+### Step 3 — Configure environment
 
 ```bash
 cp .env.example .env
-# Edit .env — set BACKEND=local, point LM_STUDIO_BASE to your LM Studio URL
 ```
 
-### 3 · Ingest Wikipedia passages
+Edit `.env`:
+
+```env
+BACKEND=local
+CHROMA_DIR=./chroma_db
+LM_STUDIO_BASE=http://localhost:1234/v1   # your LM Studio URL
+LM_STUDIO_MODEL=openai/your-model-name   # must use openai/ prefix
+```
+
+> LM Studio must be running with a GGUF model loaded and the local server enabled.
+
+### Step 4 — Download and embed the dataset
+
+The dataset is [`rag-datasets/rag-mini-wikipedia`](https://huggingface.co/datasets/rag-datasets/rag-mini-wikipedia) from Hugging Face — no Kaggle account required, `datasets` downloads it automatically.
 
 ```bash
-BACKEND=local python data/ingest.py
-# Downloads ~5k passages, embeds with MiniLM (~30s on 3080), persists to ./chroma_db/
+python data/ingest.py
 ```
 
-### 4 · Run the agent
+What this does:
+1. Downloads ~5,000 Wikipedia passages via `datasets.load_dataset()`
+2. Embeds them in batches of 512 using `sentence-transformers/all-MiniLM-L6-v2` on CUDA (~30s on RTX 3080)
+3. Persists the vector index to `./chroma_db/` using ChromaDB (cosine similarity, HNSW)
+
+Expected output:
+```
+Loading dataset 'rag-datasets/rag-mini-wikipedia'...
+  5000 passages loaded.
+Embedding 5000 passages (batch size 512)...
+  [512/5000] stored
+  [1024/5000] stored
+  ...
+  [5000/5000] stored
+Ingestion complete.
+```
+
+Verify the index was created:
+```bash
+python -c "
+from rag.retriever import retrieve_passages
+results = retrieve_passages('moon landing', top_k=3)
+for r in results:
+    print(r['score'], r['meta']['title'], r['text'][:80])
+"
+```
+
+### Step 5 — Run the agent locally
 
 ```bash
 adk web .
-# Open http://localhost:8000 → select "agent" → ask a factual question
 ```
+
+Open [http://localhost:8000](http://localhost:8000), select **agent** from the dropdown, and ask a factual question. You'll see the `retrieve_passages` tool call in the Events trace before the answer.
+
+### Step 6 — Run the eval
+
+```bash
+python eval/evaluate.py --top-k 5 --max-samples 200
+```
+
+Results are saved to `eval/results.json`. Expected Recall@5 ≈ 0.65–0.72 for MiniLM locally.
 
 ---
 
-## GCP Production
+## Step-by-Step: GCP Production
 
-### One-time setup
+### Step 1 — GCP project setup (one-time)
 
 ```bash
+# Set your project
+export GCP_PROJECT=your-project-id
+
 # Enable required APIs
 gcloud services enable bigquery.googleapis.com aiplatform.googleapis.com \
-    run.googleapis.com cloudbuild.googleapis.com
+    run.googleapis.com cloudbuild.googleapis.com \
+    --project=$GCP_PROJECT
 
-# Create BigQuery table
-bq query --use_legacy_sql=false < data/create_table.sql
+# Authenticate for local GCP calls
+gcloud auth application-default login
 ```
 
-### Ingest to BigQuery
+### Step 2 — Create the BigQuery table
 
 ```bash
-BACKEND=gcp GCP_PROJECT=<your-project> GOOGLE_GENAI_USE_VERTEXAI=1 python data/ingest.py
-# Embeds with text-embedding-004 (~$0.002 one-time cost) and loads to BigQuery
+bq query --use_legacy_sql=false --project=$GCP_PROJECT < data/create_table.sql
 ```
 
-### Pre-deploy checks
+This creates `your-project.wiki_rag.passages` with schema:
+
+```sql
+passage_id  STRING
+embedding   ARRAY<FLOAT64>   -- 768-dim (text-embedding-004)
+text        STRING
+title       STRING
+```
+
+Verify:
+```bash
+bq show $GCP_PROJECT:wiki_rag.passages
+```
+
+### Step 3 — Ingest to BigQuery
+
+```bash
+BACKEND=gcp GCP_PROJECT=$GCP_PROJECT GOOGLE_GENAI_USE_VERTEXAI=1 python data/ingest.py
+```
+
+What this does:
+1. Downloads the same ~5,000 passages from Hugging Face
+2. Embeds in batches of 50 using Vertex AI `text-embedding-004` (768-dim)
+3. Streams rows into BigQuery in chunks of 500
+
+> **Cost**: ~$0.002 one-time (5k passages × 768-dim via Vertex AI Embeddings API)
+
+Verify row count:
+```bash
+bq query --use_legacy_sql=false \
+    "SELECT COUNT(*) as rows FROM \`$GCP_PROJECT.wiki_rag.passages\`"
+# Expected: ~5000
+```
+
+### Step 4 — Run the eval on GCP
+
+```bash
+BACKEND=gcp GCP_PROJECT=$GCP_PROJECT GOOGLE_GENAI_USE_VERTEXAI=1 \
+    python eval/evaluate.py --top-k 5 --max-samples 200
+```
+
+Expected Recall@5 ≈ 0.70–0.75 (text-embedding-004 outperforms MiniLM).
+
+### Step 5 — Pre-deploy checks
 
 ```bash
 python scripts/predeploy_check.py
-# Runs 7 checks: venv location, .env vars, requirements, project size,
-# agent import simulation, Cloud Run env vars, BigQuery row count
 ```
 
-### Deploy to Cloud Run
+This runs 7 checks before deploying:
+1. `venv/` not inside project (would cause ~3 GB upload)
+2. `.env` exists at repo root with required vars
+3. `requirements.txt` has no local-only packages (`litellm`, `torch`, etc.)
+4. Project size < 100 MB
+5. `root_agent` importable under Cloud Run env vars (simulates container)
+6. `.env` excluded from upload via `.gcloudignore`
+7. BigQuery table exists and has rows
+
+Fix any `[FAIL]` before continuing.
+
+### Step 6 — Deploy to Cloud Run
 
 ```bash
 adk deploy cloud_run \
-    --project=<your-project> \
+    --project=$GCP_PROJECT \
     --region=us-central1 \
     --service_name=mini-wiki-rag-agent \
     --app_name=agent \
     --with_ui \
     /path/to/mini_wiki_rag_agent
+```
 
-# Set env vars on the deployed service
+After the build completes, set the required env vars on the running service:
+
+```bash
 gcloud run services update mini-wiki-rag-agent \
-    --set-env-vars BACKEND=gcp,GCP_PROJECT=<your-project>,GOOGLE_GENAI_USE_VERTEXAI=1 \
-    --region=us-central1 --project=<your-project>
+    --set-env-vars BACKEND=gcp,GCP_PROJECT=$GCP_PROJECT,GOOGLE_GENAI_USE_VERTEXAI=1 \
+    --region=us-central1 \
+    --project=$GCP_PROJECT
 ```
 
-### Smoke test
+> **Why this step?** ADK's deploy copies `.env` into the container (`.gcloudignore` is ignored by ADK). To avoid secrets in the image and prevent `.env` from overriding Cloud Run env vars, the required vars must be set directly on the service.
+
+### Step 7 — Smoke test
+
+The ADK API server requires a session before running. Create one, then query:
 
 ```bash
+BASE_URL=https://mini-wiki-rag-agent-<hash>.us-central1.run.app
+
 # 1. Create a session
-curl -s -X POST https://<service-url>/apps/agent/users/u1/sessions \
-    -H "Content-Type: application/json" -d '{}'
+SESSION=$(curl -s -X POST $BASE_URL/apps/agent/users/u1/sessions \
+    -H "Content-Type: application/json" -d '{}' | python -c "import sys,json; print(json.load(sys.stdin)['id'])")
 
-# 2. Send a question (use session ID from step 1)
-curl -s -X POST https://<service-url>/run \
+echo "Session: $SESSION"
+
+# 2. Ask a question
+curl -s -X POST $BASE_URL/run \
     -H "Content-Type: application/json" \
-    -d '{"app_name":"agent","user_id":"u1","session_id":"<session-id>",
-         "new_message":{"role":"user","parts":[{"text":"Who invented the telephone?"}]}}'
+    -d "{\"app_name\":\"agent\",\"user_id\":\"u1\",\"session_id\":\"$SESSION\",
+         \"new_message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Who invented the telephone?\"}]}}" \
+    | python -m json.tool
 ```
 
----
-
-## Eval
-
-```bash
-# Local
-BACKEND=local python eval/evaluate.py --top-k 5 --max-samples 200
-
-# GCP
-BACKEND=gcp GCP_PROJECT=<your-project> GOOGLE_GENAI_USE_VERTEXAI=1 \
-    python eval/evaluate.py --top-k 5 --max-samples 200
-```
-
-Results saved to `eval/results.json`.
+Or open the service URL in a browser for the ADK web UI.
 
 ---
 
@@ -242,10 +350,11 @@ Results saved to `eval/results.json`.
 
 | Decision | Choice | Reason |
 |---|---|---|
-| Vector store (GCP) | BigQuery `VECTOR_SEARCH` | Zero idle cost, no provisioned infra |
+| Vector store (GCP) | BigQuery `VECTOR_SEARCH` | Zero idle cost — no provisioned infra like Pinecone or Vertex AI Vector Search |
 | Embedding (local) | `all-MiniLM-L6-v2` | Fast on GPU, 384-dim, zero cost |
 | Embedding (GCP) | `text-embedding-004` | Higher quality (~+7% Recall@5 vs MiniLM) |
 | LLM (local) | LM Studio via LiteLLM | Reuse existing setup, zero cost |
 | LLM (GCP) | Gemini 2.5 Flash | Fast, cheap per token |
 | Agent framework | Google ADK 1.31.0 | Native Cloud Run deploy, tool calling |
-| Lazy init | `retriever._init()` on first call | ADK imports all tools at startup — module-level init loads model weights unconditionally |
+| Lazy init | `retriever._init()` on first call | ADK imports all tools at startup — module-level init would load model weights unconditionally |
+| Backend detection | Whitelist + VERTEXAI fallback | `.env` parsed as single line on Cloud Run — whitelist prevents corrupted value from selecting wrong backend |
